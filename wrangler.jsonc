@@ -1,0 +1,48 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aitagon",
+  "main": "dist/worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-12-28",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true
+    }
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "aitagon-db",
+      "database_id": "46802098-4b5f-401b-9d3f-39f26092370d"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ARENA",
+        "class_name": "BattleArena"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BattleArena"]
+    }
+  ],
+  "vars": {
+    "LLM_PROVIDER": "gemini",
+    "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta",
+    "LLM_MODEL": "gemini-3.6-flash",
+    "LLM_JUDGE_MODEL": ""
+  }
+}

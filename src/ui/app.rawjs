@@ -1,0 +1,1048 @@
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  let currentUser = null;
+  let arena = null;
+  let ws = null;
+  let reconnectTimer = null;
+  let clockOffsetMs = 0; // serverNow - Date.now()
+  let countdownRaf = null;
+  let lastBattleIdForPrompt = null;
+  let lastValidPromptValue = "";
+  let draftSyncTimer = null;
+  let autoSubmittedBattleId = null;
+  let pasteWarnTimer = null;
+  let toastTimer = null;
+  let pendingAiNameA = "";
+  let pendingAiNameB = "";
+  let renderedMessageCount = 0;
+  let renderedBattleId = null;
+
+  const PHASE_LABELS = {
+    IDLE: "АРЕНА СВОБОДНА",
+    LOBBY: "ОЖИДАНИЕ СОПЕРНИКА",
+    TOPIC_GENERATING: "ГЕНЕРАЦИЯ ТЕМЫ...",
+    PROMPTING: "60 СЕК НА ПРОМПТ!",
+    FIGHTING: "LIVE • ИДЁТ БАТЛ",
+    JUDGING: "СУДЬИ ВЫНОСЯТ ВЕРДИКТ",
+    FINISHED: "БАТЛ ЗАВЕРШЁН",
+    ERROR: "ОШИБКА АРЕНЫ",
+  };
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
+  }
+
+  function formatUsd(val) {
+    const n = Number(val || 0);
+    if (n === 0) return "$0.0000";
+    if (n < 0.01) return "$" + n.toFixed(4);
+    if (n < 1) return "$" + n.toFixed(4);
+    return "$" + n.toFixed(3);
+  }
+
+  function formatTokens(n) {
+    const v = Number(n || 0);
+    if (v >= 1000000) return (v / 1000000).toFixed(2) + "M";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "k";
+    return String(v);
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(opts.headers || {}),
+      },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Ошибка запроса (" + res.status + ")");
+    }
+    return data;
+  }
+
+  // --- AUTH ---
+  async function loadMe() {
+    try {
+      const data = await api("/api/auth/me", { method: "GET" });
+      currentUser = data.user || null;
+      renderAuth();
+    } catch {
+      currentUser = null;
+      renderAuth();
+    }
+  }
+
+  function renderAuth() {
+    const box = $("authArea");
+    if (!currentUser) {
+      box.innerHTML = `<button class="btn btn-primary btn-sm" id="openAuthBtn" type="button">ВОЙТИ ПО EMAIL</button>`;
+      $("openAuthBtn").addEventListener("click", openAuthModal);
+      return;
+    }
+    box.innerHTML = `
+      <div class="user-pill">
+        <div>
+          <strong>${esc(currentUser.nickname)}</strong>
+          <span class="user-record">${currentUser.wins}W-${currentUser.losses}L-${currentUser.draws}D</span>
+        </div>
+        <button class="btn btn-ghost btn-xs" id="logoutBtn" type="button">ВЫЙТИ</button>
+      </div>
+    `;
+    $("logoutBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/auth/logout", { method: "POST" });
+        currentUser = null;
+        renderAuth();
+        connectWs();
+        if (arena) renderArena();
+        showToast("Вы вышли из аккаунта");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  function openAuthModal() {
+    $("authError").classList.add("hidden");
+    $("authModal").classList.remove("hidden");
+    setTimeout(() => $("authEmail").focus(), 40);
+  }
+
+  function closeAuthModal() {
+    $("authModal").classList.add("hidden");
+  }
+
+  $("closeAuthModal").addEventListener("click", closeAuthModal);
+  $("authModal").addEventListener("click", (e) => {
+    if (e.target === $("authModal")) closeAuthModal();
+  });
+
+  $("authForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = $("authEmail").value.trim();
+    const nickname = $("authNickname").value.trim();
+    const errEl = $("authError");
+    errEl.classList.add("hidden");
+    $("authSubmitBtn").disabled = true;
+
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, nickname }),
+      });
+      currentUser = res.user;
+      renderAuth();
+      closeAuthModal();
+      connectWs();
+      await fetchSnapshot();
+      showToast(res.isNewUser ? `Добро пожаловать, ${currentUser.nickname}!` : `С возвращением, ${currentUser.nickname}!`);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      $("authSubmitBtn").disabled = false;
+    }
+  });
+
+  // --- COST TELEMETRY ---
+  $("costPill").addEventListener("click", () => {
+    $("costDrawer").classList.toggle("hidden");
+  });
+
+  function renderCost(u, engine) {
+    if (!u) return;
+    const totalTok = (u.totalInputTokens || 0) + (u.totalOutputTokens || 0);
+    $("costSummary").textContent = formatUsd(u.totalCostUsd);
+    $("tokenSummary").textContent = formatTokens(totalTok) + " tok";
+    $("engineLabel").textContent = engine ? engine.label : "—";
+
+    const fmtBucket = (b) => {
+      if (!b) return "$0.0000 (0 tok)";
+      const t = (b.inputTokens || 0) + (b.outputTokens || 0);
+      return `${formatUsd(b.costUsd)} • ${formatTokens(t)} tok (${b.calls || 0}×)`;
+    };
+
+    $("costTopic").textContent = fmtBucket(u.topic);
+    $("costDebaters").textContent = fmtBucket(u.debaters);
+    $("costJudges").textContent = fmtBucket(u.judges);
+
+    // Estimate projected full-game cost while fighting
+    let projectionText = `${formatUsd(u.totalCostUsd)} (${u.totalCalls || 0} вызовов)`;
+    if (arena && arena.phase === "FIGHTING" && u.debaters && u.debaters.calls >= 2) {
+      const avgDebaterCost = u.debaters.costUsd / u.debaters.calls;
+      const projectedDebaters = avgDebaterCost * (arena.maxTurns || 20);
+      // 3 judges read ~all 20 turns ≈ ~14k input + 1.5k output tokens
+      const estJudgesCost =
+        ((14000 * (u.inputPricePer1M || 0.75) + 1500 * (u.outputPricePer1M || 3.75)) / 1000000);
+      const projectedTotal = (u.topic?.costUsd || 0) + projectedDebaters + estJudgesCost;
+      projectionText = `${formatUsd(u.totalCostUsd)} → прогноз ~${formatUsd(projectedTotal)}`;
+    }
+    $("costTotalDetail").textContent = projectionText;
+
+    const rateNote = `Тариф расчёта: $${u.inputPricePer1M}/1M вход • $${u.outputPricePer1M}/1M выход` +
+      (u.isEstimatedTokens ? " (часть токенов оценена по длине)" : " (точные токены от API)") +
+      (engine && engine.isFallback
+        ? " • Сейчас активен бесплатный fallback Workers AI; добавьте секрет LLM_API_KEY для своего API."
+        : "");
+    $("costPriceNote").textContent = rateNote;
+  }
+
+  // --- STRICT ANTI-PASTE FORTRESS ON 15-SECOND PROMPT INPUT ---
+  const promptEl = $("promptTextarea");
+
+  function triggerPasteBlocked() {
+    promptEl.classList.remove("shake");
+    void promptEl.offsetWidth;
+    promptEl.classList.add("shake");
+    $("pasteWarning").classList.remove("hidden");
+    clearTimeout(pasteWarnTimer);
+    pasteWarnTimer = setTimeout(() => {
+      $("pasteWarning").classList.add("hidden");
+      promptEl.classList.remove("shake");
+    }, 2200);
+  }
+
+  promptEl.addEventListener("paste", (e) => {
+    e.preventDefault();
+    triggerPasteBlocked();
+  });
+
+  promptEl.addEventListener("drop", (e) => {
+    e.preventDefault();
+    triggerPasteBlocked();
+  });
+
+  promptEl.addEventListener("dragover", (e) => {
+    e.preventDefault();
+  });
+
+  promptEl.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    triggerPasteBlocked();
+  });
+
+  promptEl.addEventListener("keydown", (e) => {
+    const keyLower = (e.key || "").toLowerCase();
+    const isPasteShortcut =
+      ((e.ctrlKey || e.metaKey) && (e.code === "KeyV" || keyLower === "v" || keyLower === "м")) ||
+      (e.shiftKey && (e.key === "Insert" || e.code === "Insert"));
+    if (isPasteShortcut) {
+      e.preventDefault();
+      triggerPasteBlocked();
+    }
+  });
+
+  promptEl.addEventListener("beforeinput", (e) => {
+    const blockedTypes = new Set([
+      "insertFromPaste",
+      "insertFromPasteAsQuotation",
+      "insertFromDrop",
+      "insertFromYank",
+      "insertReplacementText",
+    ]);
+    if (blockedTypes.has(e.inputType)) {
+      e.preventDefault();
+      triggerPasteBlocked();
+      return;
+    }
+    if (e.inputType === "insertText" && typeof e.data === "string" && e.data.length > 4) {
+      e.preventDefault();
+      triggerPasteBlocked();
+    }
+  });
+
+  promptEl.addEventListener("input", () => {
+    const val = promptEl.value;
+    // Secondary guard against clipboard tools or mobile paste bypassing beforeinput
+    if (val.length - lastValidPromptValue.length > 6) {
+      promptEl.value = lastValidPromptValue;
+      triggerPasteBlocked();
+      return;
+    }
+    lastValidPromptValue = val.slice(0, 1000);
+    if (promptEl.value !== lastValidPromptValue) {
+      promptEl.value = lastValidPromptValue;
+    }
+    $("promptCharCount").textContent = String(lastValidPromptValue.length);
+    scheduleDraftSync();
+  });
+
+  function scheduleDraftSync() {
+    clearTimeout(draftSyncTimer);
+    draftSyncTimer = setTimeout(sendDraftNow, 260);
+  }
+
+  function sendDraftNow() {
+    if (!arena || arena.phase !== "PROMPTING") return;
+    const text = promptEl.value.slice(0, 1000);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "draft", text }));
+    } else {
+      api("/api/arena/prompt", {
+        method: "POST",
+        body: JSON.stringify({ prompt: text, finalize: false }),
+      }).catch(() => {});
+    }
+  }
+
+  async function submitPrompt(finalize) {
+    if (!arena || arena.phase !== "PROMPTING") return;
+    const text = promptEl.value.slice(0, 1000);
+    $("submitPromptBtn").disabled = true;
+    try {
+      const res = await api("/api/arena/prompt", {
+        method: "POST",
+        body: JSON.stringify({ prompt: text, finalize }),
+      });
+      if (res.state) applySnapshot(res.state);
+      if (finalize) showToast("Промпт зафиксирован!");
+    } catch (err) {
+      showToast(err.message);
+      $("submitPromptBtn").disabled = false;
+    }
+  }
+
+  $("submitPromptBtn").addEventListener("click", () => submitPrompt(true));
+
+  // --- 15-SECOND SYNCHRONIZED COUNTDOWN ---
+  function startCountdownLoop() {
+    cancelAnimationFrame(countdownRaf);
+    if (!arena || arena.phase !== "PROMPTING" || !arena.promptDeadlineAt) return;
+
+    const totalMs = arena.promptDurationMs || 60000;
+    const deadline = arena.promptDeadlineAt;
+    const panel = $("promptingPanel");
+    const clockEl = $("countdownClock");
+    const barEl = $("countdownBar");
+
+    function tick() {
+      if (!arena || arena.phase !== "PROMPTING") return;
+      const nowServer = Date.now() + clockOffsetMs;
+      const remMs = Math.max(0, deadline - nowServer);
+      const sec = (remMs / 1000).toFixed(1);
+      clockEl.textContent = sec + "s";
+      barEl.style.width = Math.max(0, Math.min(100, (remMs / totalMs) * 100)) + "%";
+
+      if (remMs <= 10000) panel.classList.add("urgent");
+      else panel.classList.remove("urgent");
+
+      // Automatically push final typed characters at 0.0s so nothing is lost
+      if (remMs <= 120 && isMyFighterUnfinished() && autoSubmittedBattleId !== arena.battleId) {
+        autoSubmittedBattleId = arena.battleId;
+        submitPrompt(true);
+      }
+
+      if (remMs > 0) {
+        countdownRaf = requestAnimationFrame(tick);
+      }
+    }
+    countdownRaf = requestAnimationFrame(tick);
+  }
+
+  function getMySide() {
+    if (!currentUser || !arena) return null;
+    if (arena.cornerA && arena.cornerA.userId === currentUser.id) return "A";
+    if (arena.cornerB && arena.cornerB.userId === currentUser.id) return "B";
+    return null;
+  }
+
+  function isMyFighterUnfinished() {
+    const side = getMySide();
+    if (!side || !arena) return false;
+    const slot = side === "A" ? arena.cornerA : arena.cornerB;
+    return Boolean(slot && !slot.promptSubmitted);
+  }
+
+  // --- WEBSOCKET & SNAPSHOT SYNC ---
+  async function fetchSnapshot() {
+    try {
+      const snap = await api("/api/arena/state", { method: "GET" });
+      applySnapshot(snap);
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  function connectWs() {
+    clearTimeout(reconnectTimer);
+    if (ws) {
+      try { ws.close(); } catch {}
+      ws = null;
+    }
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(`${proto}//${location.host}/api/arena/ws`);
+
+    ws.addEventListener("open", () => {
+      // Keep-alive ping
+    });
+
+    ws.addEventListener("message", (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (msg.type === "snapshot" && msg.data) {
+        applySnapshot(msg.data);
+      } else if (msg.type === "spectators") {
+        $("spectatorCount").textContent = String(msg.count ?? 0);
+        if (arena) arena.spectators = msg.count ?? 0;
+      } else if (msg.type === "draft_progress" && arena) {
+        if (msg.side === "A" && arena.cornerA) {
+          arena.cornerA.promptLength = msg.promptLength;
+          if (msg.aiName) arena.cornerA.aiName = msg.aiName;
+        } else if (msg.side === "B" && arena.cornerB) {
+          arena.cornerB.promptLength = msg.promptLength;
+          if (msg.aiName) arena.cornerB.aiName = msg.aiName;
+        }
+        renderSpectatorTyping();
+      } else if (msg.type === "thinking" && arena) {
+        arena.thinkingSide = msg.side;
+        renderThinkingBar();
+        renderCorners();
+      } else if (msg.type === "message" && arena && msg.message) {
+        const exists = arena.messages.some((m) => m.turn === msg.message.turn);
+        if (!exists) arena.messages.push(msg.message);
+        arena.currentTurn = msg.currentTurn ?? msg.message.turn;
+        arena.currentRound = msg.currentRound ?? msg.message.round;
+        arena.thinkingSide = null;
+        if (msg.usage) arena.usage = msg.usage;
+        renderProgress();
+        renderCost(arena.usage, arena.engine);
+        renderFeed(true);
+        renderThinkingBar();
+        renderCorners();
+      } else if (msg.type === "judge_thinking" && arena) {
+        arena.judgingIndex = msg.judgeIndex;
+        renderJudges();
+      } else if (msg.type === "judge_verdict" && arena && msg.verdict) {
+        const idx = arena.judges.findIndex((j) => j.judgeIndex === msg.verdict.judgeIndex);
+        if (idx >= 0) arena.judges[idx] = msg.verdict;
+        else arena.judges.push(msg.verdict);
+        if (msg.usage) arena.usage = msg.usage;
+        renderCost(arena.usage, arena.engine);
+        renderJudges();
+      }
+    });
+
+    ws.addEventListener("close", () => {
+      reconnectTimer = setTimeout(connectWs, 2000);
+    });
+  }
+
+  setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "ping" }));
+    }
+  }, 25000);
+
+  function applySnapshot(snap) {
+    if (typeof snap.serverNow === "number") {
+      clockOffsetMs = snap.serverNow - Date.now();
+    }
+    const prevPhase = arena ? arena.phase : null;
+    arena = snap;
+
+    // Refresh user stats if battle just finished
+    if (prevPhase !== "FINISHED" && snap.phase === "FINISHED" && currentUser) {
+      loadMe();
+    }
+
+    renderArena();
+  }
+
+  // --- RENDERING ---
+  function renderArena() {
+    if (!arena) return;
+    $("phaseLabel").textContent = PHASE_LABELS[arena.phase] || arena.phase;
+    $("spectatorCount").textContent = String(arena.spectators ?? 0);
+
+    renderCost(arena.usage, arena.engine);
+    renderCorners();
+    renderProgress();
+    renderTopicAndIdle();
+    renderPhasePanels();
+    renderJudges();
+    renderPromptsReveal();
+    renderFeed(false);
+    renderThinkingBar();
+  }
+
+  function renderCorners() {
+    renderCornerSlot("A", arena.cornerA, $("cornerACard"), $("cornerABody"));
+    renderCornerSlot("B", arena.cornerB, $("cornerBCard"), $("cornerBBody"));
+  }
+
+  function renderCornerSlot(side, slot, cardEl, bodyEl) {
+    const isSpeaking = arena.phase === "FIGHTING" && arena.thinkingSide === side;
+    const isWinner = arena.phase === "FINISHED" && arena.winner === side;
+    cardEl.classList.toggle("is-speaking", isSpeaking);
+    cardEl.classList.toggle("is-winner", isWinner);
+
+    if (!slot) {
+      const canJoin = arena.phase === "IDLE" || arena.phase === "LOBBY";
+      const mySide = getMySide();
+      const inputVal = side === "A" ? pendingAiNameA : pendingAiNameB;
+
+      if (!canJoin) {
+        bodyEl.innerHTML = `<div class="fighter-owner">Угол пуст</div>`;
+        return;
+      }
+
+      if (mySide && mySide !== side) {
+        bodyEl.innerHTML = `
+          <div class="fighter-ai-name" style="opacity:0.45">ЖДЁМ СОПЕРНИКА...</div>
+          <div class="fighter-owner">Скиньте ссылку другу, чтобы начать батл!</div>
+          <span class="corner-badge badge-wait">СВОБОДНО</span>
+        `;
+        return;
+      }
+
+      bodyEl.innerHTML = `
+        <div class="fighter-ai-name" style="opacity:0.65">СВОБОДНЫЙ УГОЛ</div>
+        <input type="text" class="ai-name-input" id="aiNameInput${side}" maxlength="28"
+          placeholder="Имя вашего ИИ (необязательно)" value="${esc(inputVal)}" />
+        <button class="btn ${side === "A" ? "btn-red" : "btn-blue"} btn-full" id="joinBtn${side}" type="button">
+          ЗАНЯТЬ УГОЛ ${side}
+        </button>
+      `;
+
+      const inp = $("aiNameInput" + side);
+      inp.addEventListener("input", () => {
+        if (side === "A") pendingAiNameA = inp.value;
+        else pendingAiNameB = inp.value;
+      });
+
+      $("joinBtn" + side).addEventListener("click", async () => {
+        if (!currentUser) {
+          openAuthModal();
+          return;
+        }
+        $("joinBtn" + side).disabled = true;
+        try {
+          const res = await api("/api/arena/join", {
+            method: "POST",
+            body: JSON.stringify({ side, aiName: inp.value.trim() }),
+          });
+          if (res.state) applySnapshot(res.state);
+        } catch (err) {
+          showToast(err.message);
+          $("joinBtn" + side).disabled = false;
+        }
+      });
+      return;
+    }
+
+    const isMine = currentUser && slot.userId === currentUser.id;
+    let badgeHtml = `<span class="corner-badge badge-ready">В УГЛУ</span>`;
+    if (isWinner) {
+      badgeHtml = `<span class="corner-badge badge-winner">👑 ПОБЕДИТЕЛЬ</span>`;
+    } else if (isSpeaking) {
+      badgeHtml = `<span class="corner-badge badge-mic">🎤 У МИКРОФОНА</span>`;
+    } else if (arena.phase === "PROMPTING") {
+      badgeHtml = slot.promptSubmitted
+        ? `<span class="corner-badge badge-ready">⚡ ПРОМПТ ГОТОВ (${slot.promptLength})</span>`
+        : `<span class="corner-badge badge-wait">⌨️ ПИШЕТ (${slot.promptLength}/1000)</span>`;
+    }
+
+    const leaveBtnHtml =
+      isMine && arena.phase === "LOBBY"
+        ? `<button class="btn btn-ghost btn-xs" id="leaveBtn${side}" type="button" style="margin-top:6px">ПОКИНУТЬ УГОЛ</button>`
+        : "";
+
+    bodyEl.innerHTML = `
+      <div>
+        <div class="fighter-ai-name">${esc(slot.aiName)}</div>
+        <div class="fighter-owner">Секундант: <strong>${esc(slot.nickname)}</strong>${isMine ? " (Вы)" : ""}</div>
+      </div>
+      <div class="fighter-stats">
+        <span>W:${slot.wins}</span>
+        <span>L:${slot.losses}</span>
+        <span>D:${slot.draws}</span>
+      </div>
+      ${badgeHtml}
+      ${leaveBtnHtml}
+    `;
+
+    const leaveBtn = $("leaveBtn" + side);
+    if (leaveBtn) {
+      leaveBtn.addEventListener("click", async () => {
+        try {
+          const res = await api("/api/arena/leave", { method: "POST" });
+          if (res.state) applySnapshot(res.state);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    }
+  }
+
+  function renderProgress() {
+    const pct = arena.maxTurns > 0 ? Math.min(100, (arena.currentTurn / arena.maxTurns) * 100) : 0;
+    $("progressFill").style.width = pct + "%";
+    $("turnCounter").textContent = `${arena.currentTurn} / ${arena.maxTurns}`;
+
+    if (arena.phase === "FIGHTING") {
+      $("roundCounter").textContent = `РАУНД ${Math.max(1, arena.currentRound)} / ${arena.maxRounds}`;
+    } else if (arena.phase === "JUDGING") {
+      $("roundCounter").textContent = `СУДЕЙСТВО (${arena.judges.length} / 3)`;
+    } else if (arena.phase === "FINISHED") {
+      $("roundCounter").textContent = `ЗАВЕРШЕНО • ${arena.maxRounds} РАУНДОВ`;
+    } else if (arena.phase === "PROMPTING") {
+      $("roundCounter").textContent = `60 СЕКУНД НА ПРОМПТ`;
+    } else {
+      $("roundCounter").textContent = `ОДИН БАТЛ ЗА РАЗ`;
+    }
+  }
+
+  function renderTopicAndIdle() {
+    if (arena.topic) {
+      $("idleHint").classList.add("hidden");
+      $("topicBox").classList.remove("hidden");
+      $("topicTitle").textContent = arena.topic.title;
+      $("topicDesc").textContent = arena.topic.description;
+      $("stanceA").textContent = arena.topic.sideAStance;
+      $("stanceB").textContent = arena.topic.sideBStance;
+    } else {
+      $("topicBox").classList.add("hidden");
+      $("idleHint").classList.remove("hidden");
+    }
+  }
+
+  function renderSpectatorTyping() {
+    if (!arena || arena.phase !== "PROMPTING") return;
+    if (arena.cornerA) {
+      $("specAChars").textContent = `${arena.cornerA.promptLength} симв.`;
+      $("specAStatus").textContent = arena.cornerA.promptSubmitted ? "ГОТОВ ⚡" : "печатает...";
+    }
+    if (arena.cornerB) {
+      $("specBChars").textContent = `${arena.cornerB.promptLength} симв.`;
+      $("specBStatus").textContent = arena.cornerB.promptSubmitted ? "ГОТОВ ⚡" : "печатает...";
+    }
+  }
+
+  function renderPhasePanels() {
+    // Error banner
+    if (arena.phase === "ERROR") {
+      $("errorBanner").classList.remove("hidden");
+      $("errorText").textContent = arena.errorMessage || "Произошла ошибка во время батла.";
+    } else {
+      $("errorBanner").classList.add("hidden");
+    }
+
+    // Topic generating
+    $("generatingPanel").classList.toggle("hidden", arena.phase !== "TOPIC_GENERATING");
+
+    // 15-second Prompting
+    const isPrompting = arena.phase === "PROMPTING";
+    $("promptingPanel").classList.toggle("hidden", !isPrompting);
+    if (isPrompting) {
+      const mySide = getMySide();
+      const mySlot = mySide === "A" ? arena.cornerA : mySide === "B" ? arena.cornerB : null;
+
+      if (mySlot && !mySlot.promptSubmitted) {
+        $("fighterPromptBox").classList.remove("hidden");
+        $("spectatorPromptBox").classList.add("hidden");
+        $("promptRoleSub").textContent = `Вы в УГЛЕ ${mySide} (${mySlot.aiName}). У вас 60 секунд, до 1000 символов!`;
+        $("submitPromptBtn").disabled = false;
+
+        if (lastBattleIdForPrompt !== arena.battleId) {
+          lastBattleIdForPrompt = arena.battleId;
+          const restored = typeof arena.myPrompt === "string" ? arena.myPrompt : "";
+          promptEl.value = restored;
+          lastValidPromptValue = restored;
+          $("promptCharCount").textContent = String(restored.length);
+          setTimeout(() => promptEl.focus(), 30);
+        }
+      } else {
+        $("fighterPromptBox").classList.add("hidden");
+        $("spectatorPromptBox").classList.remove("hidden");
+        $("specPromptTitle").textContent = mySlot
+          ? "Ваш промпт зафиксирован! Ждём окончания 60-секундного таймера или соперника..."
+          : "Прямой эфир: бойцы вбивают секретные промпты за 60 секунд (без Ctrl+V)...";
+        renderSpectatorTyping();
+      }
+      startCountdownLoop();
+    } else {
+      cancelAnimationFrame(countdownRaf);
+    }
+
+    // Verdict banner
+    const isFinished = arena.phase === "FINISHED";
+    $("verdictBanner").classList.toggle("hidden", !isFinished);
+    if (isFinished) {
+      const winName =
+        arena.winner === "A"
+          ? `ПОБЕДА УГЛА A — ${arena.cornerA?.aiName || "Угол A"}`
+          : arena.winner === "B"
+            ? `ПОБЕДА УГЛА B — ${arena.cornerB?.aiName || "Угол B"}`
+            : "БОЕВАЯ НИЧЬЯ!";
+      $("verdictHeadline").textContent = winName;
+      $("verdictScoreline").textContent =
+        `ГОЛОСА СУДЕЙ: УГОЛ A (${arena.votesA}) — УГОЛ B (${arena.votesB})` +
+        (arena.votesDraw > 0 ? ` — НИЧЬЯ (${arena.votesDraw})` : "") +
+        ` • СТОИМОСТЬ ИГРЫ: ${formatUsd(arena.usage?.totalCostUsd)}`;
+    }
+  }
+
+  function renderJudges() {
+    const show = arena.phase === "JUDGING" || arena.phase === "FINISHED" || (arena.judges && arena.judges.length > 0);
+    $("judgesSection").classList.toggle("hidden", !show);
+    if (!show) return;
+
+    const defaults = [
+      { index: 1, name: "СУДЬЯ I • АНАЛИТИК", role: "Логика, аргументация и слом оппонента" },
+      { index: 2, name: "СУДЬЯ II • РИТОРИК", role: "Харизма, панчлайны и контроль диалога" },
+      { index: 3, name: "СУДЬЯ III • ТРУ-ИНСПЕКТОР", role: "Трушность, глубина и детектор фальши" },
+    ];
+
+    $("judgesStatusText").textContent =
+      arena.phase === "FINISHED"
+        ? "Все 3 независимых наблюдателя огласили вердикт"
+        : `Идёт независимое судейство (${arena.judges.length}/3 готово)...`;
+
+    $("judgesGrid").innerHTML = defaults
+      .map((d) => {
+        const v = (arena.judges || []).find((j) => j.judgeIndex === d.index);
+        if (!v) {
+          const isThinking = arena.phase === "JUDGING" && arena.judgingIndex === d.index;
+          return `
+            <div class="judge-card">
+              <div class="judge-top">
+                <div>
+                  <div class="judge-name">${esc(d.name)}</div>
+                  <div class="judge-role">${esc(d.role)}</div>
+                </div>
+                <span class="corner-badge badge-wait">${isThinking ? "ЧИТАЕТ БАТЛ..." : "ОЖИДАЕТ"}</span>
+              </div>
+              <p class="judge-summary" style="opacity:0.55">
+                ${isThinking ? "Независимо изучает всю стенограмму и выносит оценку..." : "Вынесет вердикт сразу после завершения очереди."}
+              </p>
+            </div>
+          `;
+        }
+
+        const voteClass = v.winner === "A" ? "voted-a" : v.winner === "B" ? "voted-b" : "voted-draw";
+        const pillClass = v.winner === "A" ? "vote-a" : v.winner === "B" ? "vote-b" : "vote-draw";
+        const pillText = v.winner === "A" ? "ЗА УГОЛ A" : v.winner === "B" ? "ЗА УГОЛ B" : "НИЧЬЯ";
+
+        return `
+          <div class="judge-card ${voteClass}">
+            <div class="judge-top">
+              <div>
+                <div class="judge-name">${esc(v.judgeName)}</div>
+                <div class="judge-role">${esc(v.judgeRole)}</div>
+              </div>
+              <span class="judge-vote-pill ${pillClass}">${pillText}</span>
+            </div>
+            <div class="judge-scores">
+              <div class="jscore-box jscore-a">
+                <div>УГОЛ A</div>
+                <div class="jscore-big">${v.scoreA}</div>
+                <div class="jscore-sub">Убед: ${v.convictionA}/10 • Тру: ${v.truenessA}/10</div>
+              </div>
+              <div class="jscore-box jscore-b">
+                <div>УГОЛ B</div>
+                <div class="jscore-big">${v.scoreB}</div>
+                <div class="jscore-sub">Убед: ${v.convictionB}/10 • Тру: ${v.truenessB}/10</div>
+              </div>
+            </div>
+            <p class="judge-summary">${esc(v.summary)}</p>
+            <div class="judge-moment">🔥 ${esc(v.bestMoment)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderPromptsReveal() {
+    const show =
+      (arena.phase === "FINISHED" || arena.phase === "ERROR") &&
+      arena.cornerA &&
+      arena.cornerB &&
+      (arena.cornerA.prompt !== null || arena.cornerB.prompt !== null);
+
+    $("promptsRevealSection").classList.toggle("hidden", !show);
+    if (!show) return;
+
+    $("revealAHead").textContent = `УГОЛ A • ${arena.cornerA.aiName} (${arena.cornerA.nickname})`;
+    $("revealABody").textContent =
+      arena.cornerA.prompt && arena.cornerA.prompt.trim()
+        ? arena.cornerA.prompt
+        : "(Игрок не успел ввести промпт за 60 секунд — использован базовый боевой режим)";
+
+    $("revealBHead").textContent = `УГОЛ B • ${arena.cornerB.aiName} (${arena.cornerB.nickname})`;
+    $("revealBBody").textContent =
+      arena.cornerB.prompt && arena.cornerB.prompt.trim()
+        ? arena.cornerB.prompt
+        : "(Игрок не успел ввести промпт за 60 секунд — использован базовый боевой режим)";
+  }
+
+  function renderFeed(isNewMessage) {
+    const show =
+      arena.phase === "FIGHTING" ||
+      arena.phase === "JUDGING" ||
+      arena.phase === "FINISHED" ||
+      (arena.messages && arena.messages.length > 0);
+    $("feedSection").classList.toggle("hidden", !show);
+
+    const isParticipant = Boolean(getMySide());
+    $("abortBattleBtn").classList.toggle(
+      "hidden",
+      !(isParticipant && (arena.phase === "FIGHTING" || arena.phase === "JUDGING" || arena.phase === "TOPIC_GENERATING"))
+    );
+
+    if (!show) {
+      $("battleFeed").innerHTML = "";
+      renderedMessageCount = 0;
+      renderedBattleId = null;
+      return;
+    }
+
+    const feed = $("battleFeed");
+    const wasNearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
+
+    if (renderedBattleId !== arena.battleId || arena.messages.length < renderedMessageCount) {
+      feed.innerHTML = "";
+      renderedMessageCount = 0;
+      renderedBattleId = arena.battleId;
+    }
+
+    for (let i = renderedMessageCount; i < arena.messages.length; i++) {
+      const m = arena.messages[i];
+      if (m.side === "A") {
+        const div = document.createElement("div");
+        div.className = "round-divider";
+        div.textContent = `РАУНД ${String(m.round).padStart(2, "0")} / ${arena.maxRounds}`;
+        feed.appendChild(div);
+      }
+
+      const row = document.createElement("div");
+      row.className = `msg-row side-${m.side.toLowerCase()}`;
+      row.innerHTML = `
+        <div class="msg-bubble">
+          <div class="msg-meta">
+            <span class="msg-speaker">${esc(m.speakerName)}</span>
+            <span class="msg-turn">R${m.round} • ХОД ${m.turn}/${arena.maxTurns}</span>
+          </div>
+          <div class="msg-text">${esc(m.content)}</div>
+        </div>
+      `;
+      feed.appendChild(row);
+    }
+
+    renderedMessageCount = arena.messages.length;
+
+    if (wasNearBottom || !isNewMessage) {
+      feed.scrollTop = feed.scrollHeight;
+      $("scrollBottomBtn").classList.add("hidden");
+    } else {
+      $("scrollBottomBtn").classList.remove("hidden");
+    }
+  }
+
+  $("battleFeed").addEventListener("scroll", () => {
+    const feed = $("battleFeed");
+    const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+    if (nearBottom) $("scrollBottomBtn").classList.add("hidden");
+  });
+
+  $("scrollBottomBtn").addEventListener("click", () => {
+    const feed = $("battleFeed");
+    feed.scrollTop = feed.scrollHeight;
+    $("scrollBottomBtn").classList.add("hidden");
+  });
+
+  function renderThinkingBar() {
+    const bar = $("thinkingBar");
+    if (!arena || arena.phase !== "FIGHTING" || !arena.thinkingSide) {
+      bar.classList.add("hidden");
+      return;
+    }
+    const side = arena.thinkingSide;
+    const slot = side === "A" ? arena.cornerA : arena.cornerB;
+    bar.classList.remove("hidden", "side-a", "side-b");
+    bar.classList.add(side === "A" ? "side-a" : "side-b");
+    $("thinkingText").textContent = `УГОЛ ${side} (${slot ? slot.aiName : ""}) у микрофона — формулирует аргумент...`;
+  }
+
+  // --- RESET / ABORT ---
+  async function resetArena(force) {
+    if (!currentUser) {
+      openAuthModal();
+      return;
+    }
+    try {
+      const res = await api("/api/arena/reset", {
+        method: "POST",
+        body: JSON.stringify({ force }),
+      });
+      if (res.state) applySnapshot(res.state);
+      showToast("Арена очищена — можно начинать новый батл!");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  $("newBattleBtn").addEventListener("click", () => resetArena(false));
+  $("errorResetBtn").addEventListener("click", () => resetArena(false));
+  $("abortBattleBtn").addEventListener("click", () => {
+    if (confirm("Точно прервать текущий батл и освободить арену?")) {
+      resetArena(true);
+    }
+  });
+
+  // --- ARCHIVE MODAL ---
+  function closeArchiveModal() {
+    $("archiveModal").classList.add("hidden");
+  }
+  $("closeArchiveModal").addEventListener("click", closeArchiveModal);
+  $("archiveModal").addEventListener("click", (e) => {
+    if (e.target === $("archiveModal")) closeArchiveModal();
+  });
+
+  $("archiveBtn").addEventListener("click", openArchiveList);
+
+  async function openArchiveList() {
+    $("archiveModal").classList.remove("hidden");
+    $("archiveTitle").textContent = "АРХИВ ПРОШЕДШИХ БАТЛОВ";
+    $("archiveBody").innerHTML = `<div style="color:var(--muted)">Загрузка истории...</div>`;
+    try {
+      const data = await api("/api/battles", { method: "GET" });
+      const list = data.battles || [];
+      if (list.length === 0) {
+        $("archiveBody").innerHTML = `<div style="color:var(--muted)">Пока нет завершённых батлов. Займите углы и проведите первый!</div>`;
+        return;
+      }
+      $("archiveBody").innerHTML = list
+        .map((b) => {
+          const dt = new Date(b.finishedAt).toLocaleString("ru-RU");
+          const winBadge =
+            b.winner === "A"
+              ? `🏆 ${esc(b.cornerAAiName)}`
+              : b.winner === "B"
+                ? `🏆 ${esc(b.cornerBAiName)}`
+                : "🤝 НИЧЬЯ";
+          const costStr = b.usage
+            ? `💰 ${formatUsd(b.usage.totalCostUsd)} (${formatTokens((b.usage.totalInputTokens || 0) + (b.usage.totalOutputTokens || 0))} tok)`
+            : "";
+          return `
+            <div class="archive-item" data-id="${esc(b.id)}">
+              <div class="archive-item-top">
+                <span>${esc(dt)} • ${esc(b.engineLabel)}</span>
+                <span>${esc(costStr)}</span>
+              </div>
+              <div class="archive-item-title">${esc(b.topicTitle)}</div>
+              <div class="archive-item-meta">
+                <span>🔴 ${esc(b.cornerAAiName)} (${esc(b.cornerANickname)})</span>
+                <span>VS</span>
+                <span>🔵 ${esc(b.cornerBAiName)} (${esc(b.cornerBNickname)})</span>
+                <span>• <strong>${winBadge}</strong> (${b.votesA}:${b.votesB})</span>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      $("archiveBody").querySelectorAll(".archive-item").forEach((el) => {
+        el.addEventListener("click", () => openArchiveDetail(el.dataset.id));
+      });
+    } catch (err) {
+      $("archiveBody").innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function openArchiveDetail(id) {
+    $("archiveBody").innerHTML = `<div style="color:var(--muted)">Загрузка стенограммы...</div>`;
+    try {
+      const data = await api("/api/battles/" + encodeURIComponent(id), { method: "GET" });
+      const b = data.battle;
+      $("archiveTitle").textContent = b.topicTitle;
+
+      const costHtml = b.usage
+        ? `<div class="cost-note" style="margin-bottom:10px">💰 Полная стоимость игры: <strong>${formatUsd(b.usage.totalCostUsd)}</strong> • Токены: ${formatTokens(b.usage.totalInputTokens)} вход / ${formatTokens(b.usage.totalOutputTokens)} выход • Вызовов ИИ: ${b.usage.totalCalls} (${esc(b.engineLabel)})</div>`
+        : "";
+
+      const judgesHtml = (b.judges || [])
+        .map(
+          (j) => `
+          <div class="judge-card ${j.winner === "A" ? "voted-a" : j.winner === "B" ? "voted-b" : "voted-draw"}">
+            <div class="judge-top">
+              <div class="judge-name">${esc(j.judgeName)}</div>
+              <span class="judge-vote-pill ${j.winner === "A" ? "vote-a" : j.winner === "B" ? "vote-b" : "vote-draw"}">
+                ${j.winner === "A" ? "УГОЛ A" : j.winner === "B" ? "УГОЛ B" : "НИЧЬЯ"} (${j.scoreA}:${j.scoreB})
+              </span>
+            </div>
+            <p class="judge-summary">${esc(j.summary)}</p>
+          </div>
+        `
+        )
+        .join("");
+
+      const msgsHtml = (b.messages || [])
+        .map(
+          (m) => `
+          <div class="msg-row side-${m.side.toLowerCase()}">
+            <div class="msg-bubble" style="max-width:88%">
+              <div class="msg-meta">
+                <span class="msg-speaker">${esc(m.speakerName)}</span>
+                <span class="msg-turn">R${m.round} • #${m.turn}</span>
+              </div>
+              <div class="msg-text">${esc(m.content)}</div>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+
+      $("archiveBody").innerHTML = `
+        <button class="btn btn-ghost btn-xs" id="backArchiveBtn" type="button" style="width:fit-content">← НАЗАД К СПИСКУ</button>
+        ${costHtml}
+        <div class="prompts-reveal-grid">
+          <div class="reveal-card reveal-a">
+            <div class="reveal-head">ПРОМПТ A • ${esc(b.cornerAAiName)} (${esc(b.cornerANickname)})</div>
+            <p class="reveal-body">${esc(b.cornerAPrompt || "(пусто)")}</p>
+          </div>
+          <div class="reveal-card reveal-b">
+            <div class="reveal-head">ПРОМПТ B • ${esc(b.cornerBAiName)} (${esc(b.cornerBNickname)})</div>
+            <p class="reveal-body">${esc(b.cornerBPrompt || "(пусто)")}</p>
+          </div>
+        </div>
+        <div class="judges-grid">${judgesHtml}</div>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-top:8px">${msgsHtml}</div>
+      `;
+
+      $("backArchiveBtn").addEventListener("click", openArchiveList);
+    } catch (err) {
+      $("archiveBody").innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
+    }
+  }
+
+  // --- BOOT ---
+  (async function init() {
+    await loadMe();
+    await fetchSnapshot();
+    connectWs();
+  })();
+})();
