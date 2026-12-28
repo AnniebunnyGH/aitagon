@@ -248,6 +248,7 @@ export function renderIndexHtml(): string {
       <div class="section-header">
         <h3>🎤 ХОД БАТЛА (10 РАУНДОВ • 20 РЕПЛИК)</h3>
         <div class="feed-controls">
+          <button class="btn btn-ghost btn-xs" id="toggleTypewriterBtn" type="button" title="Переключить плавную печать реплик">⌨️ ПЕЧАТЬ: ВКЛ</button>
           <button class="btn btn-ghost btn-xs hidden" id="abortBattleBtn" type="button">ПРЕРВАТЬ БОЙ</button>
           <button class="btn btn-ghost btn-xs hidden" id="scrollBottomBtn" type="button">↓ К ПОСЛЕДНЕЙ РЕПЛИКЕ</button>
         </div>

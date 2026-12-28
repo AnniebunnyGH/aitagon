@@ -23,6 +23,8 @@
   let autoHealthChecked = false;
   let thinkingStartedAt = null;
   let thinkingTimer = null;
+  let typewriterEnabled = true;
+  let activeTypewriter = null; // { finishNow: () => void, rafId: number }
 
   const PHASE_LABELS = {
     IDLE: "АРЕНА СВОБОДНА",
@@ -889,6 +891,74 @@
         : "(Игрок не успел ввести промпт за 60 секунд — использован базовый боевой режим)";
   }
 
+  function finishActiveTypewriter() {
+    if (activeTypewriter) {
+      activeTypewriter.finishNow();
+      activeTypewriter = null;
+    }
+  }
+
+  function startTypewriter(textEl, bubbleEl, fullText, feedEl) {
+    finishActiveTypewriter();
+
+    if (!typewriterEnabled || !fullText) {
+      textEl.textContent = fullText;
+      return;
+    }
+
+    // Smooth typing over 2.8s - 6.2s depending on message length
+    const durationMs = Math.min(6200, Math.max(2800, fullText.length * 6.5));
+    const startTime = performance.now();
+    let done = false;
+
+    textEl.textContent = "";
+    textEl.classList.add("is-typing");
+    bubbleEl.classList.add("is-typing-bubble");
+    bubbleEl.title = "Нажмите, чтобы показать реплику целиком";
+
+    const finishNow = () => {
+      if (done) return;
+      done = true;
+      cancelAnimationFrame(state.rafId);
+      textEl.textContent = fullText;
+      textEl.classList.remove("is-typing");
+      bubbleEl.classList.remove("is-typing-bubble");
+      bubbleEl.removeAttribute("title");
+      if (activeTypewriter === state) activeTypewriter = null;
+    };
+
+    const state = { finishNow, rafId: 0 };
+    activeTypewriter = state;
+
+    bubbleEl.addEventListener("click", finishNow, { once: true });
+
+    function step(now) {
+      if (done) return;
+      const wasNearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 140;
+      const progress = Math.min(1, (now - startTime) / durationMs);
+      const count = Math.ceil(fullText.length * progress);
+      textEl.textContent = fullText.slice(0, count);
+
+      if (wasNearBottom) {
+        feedEl.scrollTop = feedEl.scrollHeight;
+      }
+
+      if (progress >= 1) {
+        finishNow();
+      } else {
+        state.rafId = requestAnimationFrame(step);
+      }
+    }
+
+    state.rafId = requestAnimationFrame(step);
+  }
+
+  $("toggleTypewriterBtn").addEventListener("click", () => {
+    typewriterEnabled = !typewriterEnabled;
+    $("toggleTypewriterBtn").textContent = typewriterEnabled ? "⌨️ ПЕЧАТЬ: ВКЛ" : "⚡ ПЕЧАТЬ: ВЫКЛ";
+    if (!typewriterEnabled) finishActiveTypewriter();
+  });
+
   function renderFeed(isNewMessage) {
     const show =
       arena.phase === "FIGHTING" ||
@@ -904,6 +974,7 @@
     );
 
     if (!show) {
+      finishActiveTypewriter();
       $("battleFeed").innerHTML = "";
       renderedMessageCount = 0;
       renderedBattleId = null;
@@ -914,13 +985,17 @@
     const wasNearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
 
     if (renderedBattleId !== arena.battleId || arena.messages.length < renderedMessageCount) {
+      finishActiveTypewriter();
       feed.innerHTML = "";
       renderedMessageCount = 0;
       renderedBattleId = arena.battleId;
     }
 
+    const animateLast = isNewMessage && arena.messages.length > renderedMessageCount;
+
     for (let i = renderedMessageCount; i < arena.messages.length; i++) {
       const m = arena.messages[i];
+      const isLast = i === arena.messages.length - 1;
       if (m.side === "A") {
         const div = document.createElement("div");
         div.className = "round-divider";
@@ -936,10 +1011,18 @@
             <span class="msg-speaker">${esc(m.speakerName)}</span>
             <span class="msg-turn">R${m.round} • ХОД ${m.turn}/${arena.maxTurns}</span>
           </div>
-          <div class="msg-text">${esc(m.content)}</div>
+          <div class="msg-text"></div>
         </div>
       `;
+      const bubbleEl = row.querySelector(".msg-bubble");
+      const textEl = row.querySelector(".msg-text");
       feed.appendChild(row);
+
+      if (animateLast && isLast) {
+        startTypewriter(textEl, bubbleEl, m.content, feed);
+      } else {
+        textEl.textContent = m.content;
+      }
     }
 
     renderedMessageCount = arena.messages.length;

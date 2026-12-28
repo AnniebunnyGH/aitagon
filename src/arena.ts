@@ -26,8 +26,13 @@ const MAX_TURNS = MAX_ROUNDS * 2; // 20 turns total (10 per AI)
 const MAX_PROMPT_LENGTH = 1000;
 const PROMPT_DURATION_MS = 60_000; // 60 seconds simultaneous speed-prompting
 const PROMPT_GRACE_MS = 1_500; // grace window for client auto-submit at 0.0s
-const TURN_PACE_MS = 1_000; // crisp live Versus rhythm between turns
-const JUDGE_PACE_MS = 1_500; // dramatic reveal between independent judges
+const TURN_PACE_MIN_MS = 4_500; // minimum reading pause between turns
+const TURN_PACE_MAX_MS = 9_500; // cap for longer turns
+const JUDGE_PACE_MS = 4_500; // dramatic reading pause between independent judges
+
+function computeReadingPaceMs(text: string): number {
+  return Math.min(TURN_PACE_MAX_MS, Math.max(TURN_PACE_MIN_MS, Math.round(text.length * 11)));
+}
 const LOBBY_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 min idle lobby cleanup
 
 function createIdleMeta(env: Env): ArenaMeta {
@@ -751,7 +756,7 @@ export class BattleArena extends DurableObject<Env> {
             usage: latest.usage,
             aiHealth: latest.aiHealth,
           });
-          await this.ctx.storage.setAlarm(Date.now() + TURN_PACE_MS);
+          await this.ctx.storage.setAlarm(Date.now() + computeReadingPaceMs(text));
         }
         return;
       }
