@@ -19,6 +19,10 @@
   let pendingAiNameB = "";
   let renderedMessageCount = 0;
   let renderedBattleId = null;
+  let aiChecking = false;
+  let autoHealthChecked = false;
+  let thinkingStartedAt = null;
+  let thinkingTimer = null;
 
   const PHASE_LABELS = {
     IDLE: "АРЕНА СВОБОДНА",
@@ -161,6 +165,76 @@
       $("authSubmitBtn").disabled = false;
     }
   });
+
+  // --- AI LIVE HEALTH INDICATOR ---
+  function renderAiHealth() {
+    const pill = $("aiHealthPill");
+    const label = $("aiHealthLabel");
+    if (!pill || !label) return;
+
+    pill.classList.remove("ai-ok", "ai-degraded", "ai-error", "ai-unknown", "ai-checking");
+
+    if (aiChecking) {
+      pill.classList.add("ai-checking");
+      label.textContent = "ИИ: ПИНГ...";
+      pill.title = "Проверяем отклик LLM API...";
+      return;
+    }
+
+    const h = arena && arena.aiHealth ? arena.aiHealth : null;
+    if (!h || h.status === "unknown") {
+      pill.classList.add("ai-unknown");
+      label.textContent = "ИИ: ПРОВЕРИТЬ";
+      pill.title = "Нажмите, чтобы проверить, отвечает ли ИИ прямо сейчас";
+      return;
+    }
+
+    const lat = typeof h.latencyMs === "number" ? ` • ${(h.latencyMs / 1000).toFixed(1)}s` : "";
+    const ago = h.checkedAt ? new Date(h.checkedAt).toLocaleTimeString("ru-RU") : "";
+
+    if (h.status === "ok") {
+      pill.classList.add("ai-ok");
+      label.textContent = `ИИ ЖИВОЙ${lat}`;
+      pill.title = `Модель: ${h.model} • Проверено в ${ago}. Нажмите для повторного пинга.`;
+    } else if (h.status === "degraded") {
+      pill.classList.add("ai-degraded");
+      label.textContent = `ИИ FAILOVER${lat}`;
+      pill.title = `${h.error || h.model} • Проверено в ${ago}. Нажмите для повторного пинга.`;
+    } else {
+      pill.classList.add("ai-error");
+      label.textContent = "ИИ НЕ ОТВЕЧАЕТ";
+      pill.title = `${h.error || "Ошибка API"} • ${ago}. Нажмите для повторной проверки.`;
+    }
+  }
+
+  async function checkAiHealth(silent) {
+    if (aiChecking) return;
+    aiChecking = true;
+    renderAiHealth();
+    try {
+      const res = await api("/api/health/ai", { method: "POST" });
+      if (arena && res.aiHealth) {
+        arena.aiHealth = res.aiHealth;
+      }
+      if (!silent && res.aiHealth) {
+        const h = res.aiHealth;
+        if (h.status === "ok") {
+          showToast(`ИИ живой! ${h.model} ответил за ${((h.latencyMs || 0) / 1000).toFixed(2)}с`);
+        } else if (h.status === "degraded") {
+          showToast(`ИИ живой (failover: ${h.model}, ${((h.latencyMs || 0) / 1000).toFixed(2)}с)`);
+        } else {
+          showToast(`ИИ не отвечает: ${h.error || "таймаут"}`);
+        }
+      }
+    } catch (err) {
+      if (!silent) showToast(err.message);
+    } finally {
+      aiChecking = false;
+      renderAiHealth();
+    }
+  }
+
+  $("aiHealthPill").addEventListener("click", () => checkAiHealth(false));
 
   // --- COST TELEMETRY ---
   $("costPill").addEventListener("click", () => {
@@ -417,8 +491,12 @@
           if (msg.aiName) arena.cornerB.aiName = msg.aiName;
         }
         renderSpectatorTyping();
+      } else if (msg.type === "ai_health" && arena && msg.aiHealth) {
+        arena.aiHealth = msg.aiHealth;
+        renderAiHealth();
       } else if (msg.type === "thinking" && arena) {
         arena.thinkingSide = msg.side;
+        thinkingStartedAt = Date.now();
         renderThinkingBar();
         renderCorners();
       } else if (msg.type === "message" && arena && msg.message) {
@@ -427,9 +505,12 @@
         arena.currentTurn = msg.currentTurn ?? msg.message.turn;
         arena.currentRound = msg.currentRound ?? msg.message.round;
         arena.thinkingSide = null;
+        thinkingStartedAt = null;
         if (msg.usage) arena.usage = msg.usage;
+        if (msg.aiHealth) arena.aiHealth = msg.aiHealth;
         renderProgress();
         renderCost(arena.usage, arena.engine);
+        renderAiHealth();
         renderFeed(true);
         renderThinkingBar();
         renderCorners();
@@ -441,7 +522,9 @@
         if (idx >= 0) arena.judges[idx] = msg.verdict;
         else arena.judges.push(msg.verdict);
         if (msg.usage) arena.usage = msg.usage;
+        if (msg.aiHealth) arena.aiHealth = msg.aiHealth;
         renderCost(arena.usage, arena.engine);
+        renderAiHealth();
         renderJudges();
       }
     });
@@ -479,7 +562,14 @@
     $("spectatorCount").textContent = String(arena.spectators ?? 0);
 
     renderCost(arena.usage, arena.engine);
+    renderAiHealth();
     renderCorners();
+
+    // Run one lightweight health check on first load if never checked yet
+    if (!autoHealthChecked && (!arena.aiHealth || arena.aiHealth.status === "unknown")) {
+      autoHealthChecked = true;
+      checkAiHealth(true);
+    }
     renderProgress();
     renderTopicAndIdle();
     renderPhasePanels();
@@ -876,15 +966,23 @@
 
   function renderThinkingBar() {
     const bar = $("thinkingBar");
+    clearInterval(thinkingTimer);
     if (!arena || arena.phase !== "FIGHTING" || !arena.thinkingSide) {
       bar.classList.add("hidden");
+      thinkingStartedAt = null;
       return;
     }
     const side = arena.thinkingSide;
     const slot = side === "A" ? arena.cornerA : arena.cornerB;
     bar.classList.remove("hidden", "side-a", "side-b");
     bar.classList.add(side === "A" ? "side-a" : "side-b");
-    $("thinkingText").textContent = `УГОЛ ${side} (${slot ? slot.aiName : ""}) у микрофона — формулирует аргумент...`;
+    if (!thinkingStartedAt) thinkingStartedAt = Date.now();
+    const updateElapsed = () => {
+      const sec = ((Date.now() - thinkingStartedAt) / 1000).toFixed(1);
+      $("thinkingText").textContent = `УГОЛ ${side} (${slot ? slot.aiName : ""}) у микрофона — генерирует ответ... ${sec}s`;
+    };
+    updateElapsed();
+    thinkingTimer = setInterval(updateElapsed, 200);
   }
 
   // --- RESET / ABORT ---

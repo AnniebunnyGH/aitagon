@@ -6,8 +6,10 @@ import {
   generateDebateTopic,
   generateJudgeVerdict,
   getEngineInfo,
+  pingLLM,
 } from "./llm";
 import type {
+  AiHealthStatus,
   ArenaMeta,
   ArenaSnapshot,
   BattleMessage,
@@ -51,6 +53,13 @@ function createIdleMeta(env: Env): ArenaMeta {
     errorMessage: null,
     retryCount: 0,
     usage: createEmptyUsage(env),
+    aiHealth: {
+      status: "unknown",
+      model: getEngineInfo(env).model,
+      latencyMs: null,
+      checkedAt: null,
+      error: null,
+    },
     updatedAt: Date.now(),
   };
 }
@@ -175,12 +184,18 @@ export class BattleArena extends DurableObject<Env> {
       else if (meta.cornerB?.userId === viewerUserId) myPrompt = meta.cornerB.prompt;
     }
 
-    // Refresh idle arena config defaults if updated via deploy
     const engine = getEngineInfo(this.env);
     const usage =
       meta.phase === "IDLE" && meta.usage.totalCalls === 0
         ? createEmptyUsage(this.env)
         : meta.usage;
+    const aiHealth: AiHealthStatus = meta.aiHealth ?? {
+      status: "unknown",
+      model: engine.model,
+      latencyMs: null,
+      checkedAt: null,
+      error: null,
+    };
     const effectiveMaxRounds = meta.phase === "IDLE" || meta.phase === "LOBBY" ? MAX_ROUNDS : meta.maxRounds;
     const effectiveMaxTurns = meta.phase === "IDLE" || meta.phase === "LOBBY" ? MAX_TURNS : meta.maxTurns;
 
@@ -210,6 +225,7 @@ export class BattleArena extends DurableObject<Env> {
       judges,
       spectators,
       engine,
+      aiHealth,
       usage,
       serverNow: Date.now(),
       myPrompt,
@@ -303,6 +319,10 @@ export class BattleArena extends DurableObject<Env> {
     if (path === "/reset" && request.method === "POST") {
       const body = (await request.json()) as { userId: string; force?: boolean };
       return this.handleReset(body.userId, Boolean(body.force));
+    }
+
+    if (path === "/health/ai" && request.method === "POST") {
+      return this.handleAiHealthCheck();
     }
 
     return new Response("Not found", { status: 404 });
@@ -561,9 +581,38 @@ export class BattleArena extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
     this.clearBattleTables();
     const fresh = createIdleMeta(this.env);
+    if (meta.aiHealth) fresh.aiHealth = meta.aiHealth;
     this.saveMeta(fresh);
     this.broadcastState();
     return Response.json({ ok: true, state: this.buildSnapshot(userId) });
+  }
+
+  private async handleAiHealthCheck(): Promise<Response> {
+    const meta = this.getMeta();
+    const now = Date.now();
+    // Reuse fresh result within 12 seconds to avoid redundant LLM calls
+    if (meta.aiHealth?.checkedAt && now - meta.aiHealth.checkedAt < 12_000) {
+      return Response.json({ aiHealth: meta.aiHealth, cached: true });
+    }
+    const health = await pingLLM(this.env);
+    const latest = this.getMeta();
+    latest.aiHealth = health;
+    this.saveMeta(latest);
+    this.broadcast({ type: "ai_health", aiHealth: health });
+    return Response.json({ aiHealth: health, cached: false });
+  }
+
+  private recordHealthyCall(meta: ArenaMeta, usedModel?: string, latencyMs?: number): void {
+    const info = getEngineInfo(this.env);
+    const actualModel = usedModel || info.model;
+    const degraded = !info.isFallback && actualModel !== info.model;
+    meta.aiHealth = {
+      status: degraded ? "degraded" : "ok",
+      model: actualModel,
+      latencyMs: latencyMs ?? null,
+      checkedAt: Date.now(),
+      error: degraded ? `Failover на ${actualModel} (${info.model} перегружена)` : null,
+    };
   }
 
   async alarm(): Promise<void> {
@@ -589,6 +638,9 @@ export class BattleArena extends DurableObject<Env> {
         meta.promptDeadlineAt = now + PROMPT_DURATION_MS;
         meta.retryCount = 0;
         addUsage(meta.usage, "topic", topicUsage);
+        if (topicUsage.inputTokens > 0 || topicUsage.outputTokens > 0) {
+          this.recordHealthyCall(meta, topicUsage.model, topicUsage.latencyMs);
+        }
         this.saveMeta(meta);
         this.broadcastState();
         // Wait 15s + short grace window for client auto-submit at 0.0s
@@ -652,6 +704,7 @@ export class BattleArena extends DurableObject<Env> {
         if (latest.battleId !== meta.battleId || latest.phase !== "FIGHTING") return;
 
         addUsage(latest.usage, "debaters", turnUsage);
+        this.recordHealthyCall(latest, turnUsage.model, turnUsage.latencyMs);
 
         const now = Date.now();
         const inserted = this.ctx.storage.sql
@@ -685,7 +738,7 @@ export class BattleArena extends DurableObject<Env> {
           latest.phase = "JUDGING";
           latest.judgingIndex = 1;
           this.saveMeta(latest);
-          this.broadcast({ type: "message", message: msg, usage: latest.usage });
+          this.broadcast({ type: "message", message: msg, usage: latest.usage, aiHealth: latest.aiHealth });
           this.broadcastState();
           await this.ctx.storage.setAlarm(Date.now() + JUDGE_PACE_MS);
         } else {
@@ -696,6 +749,7 @@ export class BattleArena extends DurableObject<Env> {
             currentTurn: nextTurn,
             currentRound: round,
             usage: latest.usage,
+            aiHealth: latest.aiHealth,
           });
           await this.ctx.storage.setAlarm(Date.now() + TURN_PACE_MS);
         }
@@ -733,6 +787,7 @@ export class BattleArena extends DurableObject<Env> {
         if (latest.battleId !== meta.battleId || latest.phase !== "JUDGING") return;
 
         addUsage(latest.usage, "judges", judgeUsage);
+        this.recordHealthyCall(latest, judgeUsage.model, judgeUsage.latencyMs);
 
         this.ctx.storage.sql.exec(
           `INSERT OR REPLACE INTO arena_judges (judge_index, verdict_json) VALUES (?, ?)`,
@@ -742,7 +797,7 @@ export class BattleArena extends DurableObject<Env> {
         latest.retryCount = 0;
         this.saveMeta(latest);
 
-        this.broadcast({ type: "judge_verdict", verdict, usage: latest.usage });
+        this.broadcast({ type: "judge_verdict", verdict, usage: latest.usage, aiHealth: latest.aiHealth });
 
         const allJudges = this.getJudges();
         if (allJudges.length >= 3) {
@@ -777,6 +832,13 @@ export class BattleArena extends DurableObject<Env> {
     meta.thinkingSide = null;
     meta.judgingIndex = null;
     meta.errorMessage = errorMessage;
+    meta.aiHealth = {
+      status: "error",
+      model: getEngineInfo(this.env).model,
+      latencyMs: null,
+      checkedAt: Date.now(),
+      error: errorMessage,
+    };
     this.saveMeta(meta);
     this.broadcastState();
   }

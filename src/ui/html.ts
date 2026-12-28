@@ -38,6 +38,10 @@ export function renderIndexHtml(): string {
           <span id="spectatorCount">0</span>
           <span class="hide-sm">ОНЛАЙН</span>
         </div>
+        <button class="pill pill-ai ai-unknown" id="aiHealthPill" type="button" title="Нажмите, чтобы проверить доступность ИИ">
+          <span class="ai-dot" id="aiDot"></span>
+          <span id="aiHealthLabel">ИИ: ПРОВЕРКА...</span>
+        </button>
         <button class="pill pill-cost" id="costPill" type="button" title="Детализация стоимости текущей игры">
           <span>💰</span>
           <span id="costSummary">$0.0000</span>

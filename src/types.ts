@@ -122,6 +122,14 @@ export interface EngineInfo {
   label: string;
 }
 
+export interface AiHealthStatus {
+  status: "unknown" | "ok" | "degraded" | "error";
+  model: string;
+  latencyMs: number | null;
+  checkedAt: number | null;
+  error: string | null;
+}
+
 export interface ArenaMeta {
   battleId: string;
   phase: BattlePhase;
@@ -144,6 +152,7 @@ export interface ArenaMeta {
   errorMessage: string | null;
   retryCount: number;
   usage: BattleUsage;
+  aiHealth?: AiHealthStatus;
   updatedAt: number;
 }
 
@@ -173,6 +182,7 @@ export interface ArenaSnapshot {
   judges: JudgeVerdict[];
   spectators: number;
   engine: EngineInfo;
+  aiHealth: AiHealthStatus;
   usage: BattleUsage;
   serverNow: number;
   myPrompt?: string;

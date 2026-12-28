@@ -1,4 +1,5 @@
 import type {
+  AiHealthStatus,
   BattleMessage,
   BattleTopic,
   BattleUsage,
@@ -19,6 +20,8 @@ export interface CallUsage {
   outputTokens: number;
   costUsd: number;
   isEstimated: boolean;
+  model?: string;
+  latencyMs?: number;
 }
 
 const FALLBACK_WORKERS_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -250,6 +253,7 @@ async function callLLM(
     thinkingLevel?: "MINIMAL" | "LOW" | "MEDIUM";
   } = {}
 ): Promise<{ text: string; usage: CallUsage }> {
+  const startedAt = Date.now();
   const info = getEngineInfo(env);
   const model = opts.model ?? info.model;
   const temperature = opts.temperature ?? 0.85;
@@ -295,6 +299,8 @@ async function callLLM(
         outputTokens,
         costUsd: computeCostUsd(inputTokens, outputTokens, pricing),
         isEstimated: !hasReal,
+        model,
+        latencyMs: Date.now() - startedAt,
       },
     };
   }
@@ -358,6 +364,8 @@ async function callLLM(
         outputTokens,
         costUsd: computeCostUsd(inputTokens, outputTokens, pricing),
         isEstimated: !hasReal,
+        model,
+        latencyMs: Date.now() - startedAt,
       },
     };
   }
@@ -474,6 +482,8 @@ async function callLLM(
             outputTokens,
             costUsd: computeCostUsd(inputTokens, outputTokens, usedPricing),
             isEstimated: !hasReal,
+            model: candidate,
+            latencyMs: Date.now() - startedAt,
           },
         };
       } catch (err) {
@@ -550,8 +560,39 @@ async function callLLM(
       outputTokens,
       costUsd: exactCost,
       isEstimated: !hasReal,
+      model,
+      latencyMs: Date.now() - startedAt,
     },
   };
+}
+
+export async function pingLLM(env: Env): Promise<AiHealthStatus> {
+  const info = getEngineInfo(env);
+  const t0 = Date.now();
+  try {
+    const res = await callLLM(
+      env,
+      [{ role: "user", content: "Ответь одним словом: OK" }],
+      { temperature: 0, maxTokens: 12, thinkingLevel: "MINIMAL" }
+    );
+    const usedModel = res.usage.model || info.model;
+    const isDegraded = !info.isFallback && usedModel !== info.model;
+    return {
+      status: isDegraded ? "degraded" : "ok",
+      model: usedModel,
+      latencyMs: res.usage.latencyMs ?? Date.now() - t0,
+      checkedAt: Date.now(),
+      error: isDegraded ? `Основная модель (${info.model}) перегружена — активен failover ${usedModel}` : null,
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      model: info.model,
+      latencyMs: Date.now() - t0,
+      checkedAt: Date.now(),
+      error: err instanceof Error ? err.message.slice(0, 220) : String(err).slice(0, 220),
+    };
+  }
 }
 
 function extractJsonObject<T>(raw: string): T | null {

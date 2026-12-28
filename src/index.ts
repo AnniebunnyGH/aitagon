@@ -180,6 +180,11 @@ export default {
       return withHeaders(res, { "Cache-Control": "no-store" });
     }
 
+    if (path === "/api/health/ai" && method === "POST") {
+      const res = await arenaStub.fetch("https://arena/health/ai", { method: "POST" });
+      return withHeaders(res, { "Cache-Control": "no-store" });
+    }
+
     if (path === "/api/arena/join" && method === "POST") {
       const user = await getSessionUser(request, env);
       if (!user) {
