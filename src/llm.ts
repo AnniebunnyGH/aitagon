@@ -213,7 +213,7 @@ export function getEngineInfo(env: Env): EngineInfo {
     provider === "anthropic"
       ? "claude-sonnet-4-20250514"
       : provider === "gemini"
-        ? "gemini-3.6-flash"
+        ? "gemini-3.5-flash-lite"
         : provider === "openrouter"
           ? "openai/gpt-4o-mini"
           : "gpt-4o-mini";
@@ -377,73 +377,117 @@ async function callLLM(
         parts: [{ text: m.content }],
       }));
 
-    const isGemini3 = /^gemini-3/i.test(model);
-    const thinkingLevel = opts.thinkingLevel ?? "MINIMAL";
-    const thinkingHeadroom = isGemini3 ? (thinkingLevel === "LOW" ? 900 : 350) : 0;
-
-    const generationConfig: Record<string, unknown> = {
-      temperature,
-      maxOutputTokens: maxTokens + thinkingHeadroom,
-      responseMimeType: opts.jsonMode ? "application/json" : undefined,
-    };
-    if (isGemini3) {
-      generationConfig.thinkingConfig = { thinkingLevel };
-    }
-
-    const res = await fetch(
-      `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        signal: AbortSignal.timeout(25_000),
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          systemInstruction: systemText ? { parts: [{ text: systemText }] } : undefined,
-          contents:
-            contents.length > 0 ? contents : [{ role: "user", parts: [{ text: "Начинай." }] }],
-          generationConfig,
-        }),
-      }
+    // Automatic failover across Gemini Flash models when one hits 503 high demand or timeout
+    const candidateModels = Array.from(
+      new Set([model, "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
     );
 
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      throw new Error(`Gemini API ${res.status}: ${errBody.slice(0, 260)}`);
+    let lastError: Error = new Error("Gemini API unavailable");
+
+    for (const candidate of candidateModels) {
+      const isGemini3 = /^gemini-3/i.test(candidate);
+      const isGemini25 = /^gemini-2\.5/i.test(candidate);
+      const thinkingLevel = opts.thinkingLevel ?? "MINIMAL";
+      const thinkingHeadroom = isGemini3
+        ? thinkingLevel === "LOW"
+          ? 700
+          : 250
+        : isGemini25
+          ? thinkingLevel === "LOW"
+            ? 512
+            : 0
+          : 0;
+
+      const generationConfig: Record<string, unknown> = {
+        temperature,
+        maxOutputTokens: maxTokens + thinkingHeadroom,
+        responseMimeType: opts.jsonMode ? "application/json" : undefined,
+      };
+      if (isGemini3) {
+        generationConfig.thinkingConfig = { thinkingLevel };
+      } else if (isGemini25) {
+        generationConfig.thinkingConfig = {
+          thinkingBudget: thinkingLevel === "LOW" ? 512 : 0,
+        };
+      }
+
+      try {
+        const res = await fetch(
+          `${baseUrl}/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(18_000),
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              systemInstruction: systemText ? { parts: [{ text: systemText }] } : undefined,
+              contents:
+                contents.length > 0 ? contents : [{ role: "user", parts: [{ text: "Начинай." }] }],
+              generationConfig,
+            }),
+          }
+        );
+
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => "");
+          lastError = new Error(`Gemini (${candidate}) ${res.status}: ${errBody.slice(0, 220)}`);
+          // Fail over to next model on overload/rate-limit/not-found/server errors
+          if (res.status === 429 || res.status === 404 || res.status >= 500) {
+            console.warn(JSON.stringify({ event: "gemini_failover", from: candidate, status: res.status }));
+            continue;
+          }
+          throw lastError;
+        }
+
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            thoughtsTokenCount?: number;
+          };
+        };
+        const parts = data.candidates?.[0]?.content?.parts ?? [];
+        const text = parts
+          .filter((p) => !p.thought && typeof p.text === "string")
+          .map((p) => p.text ?? "")
+          .join("")
+          .trim();
+        if (!text) {
+          lastError = new Error(`Gemini (${candidate}) вернул пустой ответ`);
+          continue;
+        }
+
+        const usedPricing = resolveModelPricing(env, candidate, false);
+        const hasReal =
+          typeof data.usageMetadata?.promptTokenCount === "number" &&
+          typeof data.usageMetadata?.candidatesTokenCount === "number";
+        const inputTokens = hasReal ? data.usageMetadata!.promptTokenCount! : estInput;
+        const thoughtsTokens = data.usageMetadata?.thoughtsTokenCount ?? 0;
+        const outputTokens = hasReal
+          ? data.usageMetadata!.candidatesTokenCount! + thoughtsTokens
+          : estimateTokens(text);
+
+        return {
+          text,
+          usage: {
+            inputTokens,
+            outputTokens,
+            costUsd: computeCostUsd(inputTokens, outputTokens, usedPricing),
+            isEstimated: !hasReal,
+          },
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        lastError = err instanceof Error ? err : new Error(errMsg);
+        if (errMsg.includes("abort") || errMsg.includes("timeout") || errMsg.includes("Timeout")) {
+          console.warn(JSON.stringify({ event: "gemini_failover_timeout", from: candidate }));
+          continue;
+        }
+        throw lastError;
+      }
     }
 
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-        thoughtsTokenCount?: number;
-      };
-    };
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
-    const text = parts
-      .filter((p) => !p.thought && typeof p.text === "string")
-      .map((p) => p.text ?? "")
-      .join("")
-      .trim();
-    if (!text) throw new Error("Gemini вернул пустой ответ");
-
-    const hasReal =
-      typeof data.usageMetadata?.promptTokenCount === "number" &&
-      typeof data.usageMetadata?.candidatesTokenCount === "number";
-    const inputTokens = hasReal ? data.usageMetadata!.promptTokenCount! : estInput;
-    const thoughtsTokens = data.usageMetadata?.thoughtsTokenCount ?? 0;
-    const outputTokens = hasReal
-      ? data.usageMetadata!.candidatesTokenCount! + thoughtsTokens
-      : estimateTokens(text);
-
-    return {
-      text,
-      usage: {
-        inputTokens,
-        outputTokens,
-        costUsd: computeCostUsd(inputTokens, outputTokens, pricing),
-        isEstimated: !hasReal,
-      },
-    };
+    throw lastError;
   }
 
   // OpenAI-compatible (OpenAI, OpenRouter, DeepSeek, Groq, xAI, Together, etc.)
